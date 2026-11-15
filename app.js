@@ -178,6 +178,59 @@ const DEFAULT_DATA = {
   kundalikSelections: {}
 };
 
+// --- 2.5 INDEXEDDB DISASTER RECOVERY SHIELD ---
+const IDB_NAME = 'DavomatProShieldDB';
+const IDB_STORE = 'app_state';
+
+function initIndexedDB() {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !window.indexedDB) return resolve(null);
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+function saveToIndexedDB(state) {
+  initIndexedDB().then(db => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.put({ id: 'davomat_pro_backup', data: state, updatedAt: new Date().toISOString() });
+    } catch (e) {
+      console.warn('IDB save error', e);
+    }
+  });
+}
+
+function loadFromIndexedDB() {
+  return new Promise((resolve) => {
+    initIndexedDB().then(db => {
+      if (!db) return resolve(null);
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.get('davomat_pro_backup');
+        req.onsuccess = () => resolve(req.result ? req.result.data : null);
+        req.onerror = () => resolve(null);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  });
+}
+
 // --- 3. APP STATE MANAGEMENT ---
 class DavomatApp {
   constructor() {
@@ -188,7 +241,36 @@ class DavomatApp {
     
     this.initElements();
     this.bindEvents();
+    this.initPersistentStorageAndRecovery();
     this.render();
+  }
+
+  async initPersistentStorageAndRecovery() {
+    // 1. Request browser Persistent Storage (protects against automatic browser storage eviction)
+    if (navigator.storage && navigator.storage.persist) {
+      try {
+        const isPersisted = await navigator.storage.persisted();
+        if (!isPersisted) {
+          await navigator.storage.persist();
+        }
+      } catch (e) {}
+    }
+
+    // 2. Disaster recovery: if localStorage was cleared/empty, auto-recover from IndexedDB mirror
+    try {
+      const hasLocalData = localStorage.getItem('davomat_pro_data');
+      if (!hasLocalData) {
+        const idbData = await loadFromIndexedDB();
+        if (idbData && idbData.classes && idbData.classes.length > 0) {
+          this.state = idbData;
+          this.saveState();
+          this.render();
+          this.showToast('🛡️ Ma\'lumotlar xavfsiz zaxiradan (IndexedDB) avtomatik tiklandi!');
+        }
+      } else {
+        saveToIndexedDB(this.state);
+      }
+    } catch (e) {}
   }
 
   loadState() {
@@ -208,9 +290,17 @@ class DavomatApp {
   saveState() {
     try {
       localStorage.setItem('davomat_pro_data', JSON.stringify(this.state));
+      saveToIndexedDB(this.state);
     } catch (e) {
       console.error('Failed to save state', e);
     }
+  }
+
+  shouldShowBackupAlert() {
+    if (!this.state.lastBackupDate) return true;
+    const lastDate = new Date(this.state.lastBackupDate);
+    const diffDays = (new Date() - lastDate) / (1000 * 60 * 60 * 24);
+    return diffDays >= 7;
   }
 
   t(key) {
@@ -560,7 +650,18 @@ class DavomatApp {
       filteredStudents = currentClass.students.filter(s => s.name.toLowerCase().includes(q));
     }
 
+    const backupAlertHtml = this.shouldShowBackupAlert() ? `
+      <div class="backup-alert-banner" id="backupAlertBanner">
+        <div class="backup-alert-text">
+          <span>💡</span>
+          <span><strong>Haftalik zaxira:</strong> Ma'lumotlarni yo'qotmaslik uchun zaxira faylini saqlab qo'yish tavsiya etiladi.</span>
+        </div>
+        <button type="button" class="btn-backup-now" id="btnQuickBackupNow">📥 Zaxirani olish</button>
+      </div>
+    ` : '';
+
     let html = `
+      ${backupAlertHtml}
       <!-- Stats & Quick Fill Banner -->
       <div class="stats-banner">
         <div class="stats-group">
@@ -642,6 +743,14 @@ class DavomatApp {
     document.getElementById('btnSetAllPresent').addEventListener('click', () => {
       this.setAllPresent();
     });
+
+    const btnQuickBackup = document.getElementById('btnQuickBackupNow');
+    if (btnQuickBackup) {
+      btnQuickBackup.addEventListener('click', () => {
+        this.downloadBackupJSON();
+        this.render();
+      });
+    }
   }
 
   renderAttendanceViewOnly() {
@@ -961,11 +1070,14 @@ class DavomatApp {
           <p style="font-size:12px; color:#64748b; margin-bottom:12px;">
             Barcha ma'lumotlar telefoningiz xotirasida 1 yil davomida ishonchli saqlanadi. Xohlasangiz, fayl shaklida kompyuterga yoki boshqa telefonga ko'chirishingiz mumkin.
           </p>
-          <div style="display:flex; gap:8px;">
-            <button class="btn-secondary" id="btnDownloadBackup" style="flex:1;">
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn-secondary" id="btnDownloadBackup" style="flex:1; min-width:140px;">
               📥 Zaxira yuklab olish
             </button>
-            <label class="btn-secondary" style="flex:1; text-align:center; cursor:pointer;">
+            <button class="btn-secondary" id="btnTelegramBackup" style="flex:1; min-width:140px; background:#f0fdf4; border-color:#86efac; color:#166534; font-weight:700;">
+              ✈️ Telegramga yuborish
+            </button>
+            <label class="btn-secondary" style="flex:1; min-width:140px; text-align:center; cursor:pointer;">
               📤 Zaxirani tiklash
               <input type="file" id="fileRestoreInput" accept=".json" style="display:none;">
             </label>
@@ -983,6 +1095,13 @@ class DavomatApp {
     document.getElementById('btnDownloadBackup').addEventListener('click', () => {
       this.downloadBackupJSON();
     });
+
+    const btnTg = document.getElementById('btnTelegramBackup');
+    if (btnTg) {
+      btnTg.addEventListener('click', () => {
+        this.shareBackupToTelegram();
+      });
+    }
 
     document.getElementById('fileRestoreInput').addEventListener('change', (e) => {
       const file = e.target.files[0];
@@ -1012,7 +1131,8 @@ class DavomatApp {
       return;
     }
 
-    const wb = XLSX.utils.book_new();
+    try {
+      const wb = XLSX.utils.book_new();
 
     this.state.classes.forEach(cls => {
       const rows = [];
@@ -1037,17 +1157,59 @@ class DavomatApp {
       XLSX.utils.book_append_sheet(wb, ws, cls.name.replace(/[^a-zA-Z0-9]/g, '_'));
     });
 
-    XLSX.writeFile(wb, `Davomat_Hisoboti_${this.getTodayDateString()}.xlsx`);
-    this.showToast('Excel fayl yuklab olindi! 📊');
+      // Robust Blob download for desktop, mobile & PWA
+      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      this.triggerDownload(blob, `Davomat_Hisoboti_${this.getTodayDateString()}.xlsx`);
+      this.showToast('Excel fayl yuklab olindi! 📊');
+    } catch (err) {
+      console.error('Excel export error:', err);
+      try {
+        XLSX.writeFile(wb, `Davomat_Hisoboti_${this.getTodayDateString()}.xlsx`);
+      } catch (e2) {
+        alert('Excel yuklab olishda xatolik: ' + err.message);
+      }
+    }
+  }
+
+  triggerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.style.display = 'none';
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }, 500);
   }
 
   downloadBackupJSON() {
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(this.state, null, 2));
-    const dlAnchorElem = document.createElement('a');
-    dlAnchorElem.setAttribute("href", dataStr);
-    dlAnchorElem.setAttribute("download", `davomat_pro_backup_${this.getTodayDateString()}.json`);
-    dlAnchorElem.click();
-    this.showToast('Zaxira fayli yuklandi!');
+    this.state.lastBackupDate = new Date().toISOString();
+    this.saveState();
+    const jsonStr = JSON.stringify(this.state, null, 2);
+    const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+    this.triggerDownload(blob, `davomat_pro_backup_${this.getTodayDateString()}.json`);
+    this.showToast('Zaxira fayli yuklandi! 💾');
+  }
+
+  shareBackupToTelegram() {
+    this.state.lastBackupDate = new Date().toISOString();
+    this.saveState();
+    
+    let summaryText = `📊 Davomat Pro — Zaxira va Hisobot (${this.getTodayDateString()}):\n`;
+    summaryText += `Sinflar soni: ${this.state.classes.length} ta\n`;
+    this.state.classes.forEach(c => {
+      summaryText += `• ${c.name}: ${c.students.length} nafar o'quvchi\n`;
+    });
+    summaryText += `\nIlova: https://davomatpro.vercel.app`;
+    
+    this.downloadBackupJSON();
+    
+    const tgUrl = `https://t.me/share/url?url=${encodeURIComponent('https://davomatpro.vercel.app')}&text=${encodeURIComponent(summaryText)}`;
+    window.open(tgUrl, '_blank');
   }
 }
 
